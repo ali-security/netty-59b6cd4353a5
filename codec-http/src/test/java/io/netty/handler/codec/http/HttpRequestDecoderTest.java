@@ -1515,6 +1515,101 @@ public class HttpRequestDecoderTest {
         assertFalse(channel.finish());
     }
 
+    @ParameterizedTest(name = "[{index}] '{arguments}'")
+    @ValueSource(strings = {
+        "",
+        "5 ",
+        " 5",
+        "5 c",
+        "5 x",
+        "5 c;foo=bar",
+        "  5 c",
+        "  5 x",
+        "  5 c;foo=bar",
+    })
+    public void mustRejectChunkSizeWithIllegalWhitespaceOrExtraTokens(String chunkSizeLine) {
+        String requestStr = "POST / HTTP/1.1\r\n" +
+            "Host: example\r\n" +
+            "Transfer-Encoding: chunked\r\n" +
+            "\r\n" +
+            chunkSizeLine + "\r\n" +
+            "GPOST\r\n" +
+            "0\r\n" +
+            "\r\n" +
+            "GET /smuggled HTTP/1.1\r\n" +
+            "Host: example\r\n" +
+            "\r\n";
+
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+
+        // The request headers parse fine.
+        HttpRequest request = channel.readInbound();
+        assertTrue(request.decoderResult().isSuccess());
+        assertThat(request.protocolVersion()).isEqualTo(HttpVersion.HTTP_1_1);
+        assertThat(request.method()).isEqualTo(HttpMethod.POST);
+
+        // But the malformed chunk-size line must be rejected, not truncated at the whitespace.
+        HttpContent content = channel.readInbound();
+        assertTrue(content.decoderResult().isFailure());
+        if (chunkSizeLine.indexOf(';') >= 0) {
+            // 4.2.12 has the chunk-extension check of 3b76df1856 without its follow-up b2c0dfdad6,
+            // so it rejects these lines before it parses the chunk size.
+            assertThat(content.decoderResult().cause()).isInstanceOf(InvalidChunkExtensionException.class);
+        } else {
+            assertThat(content.decoderResult().cause()).hasMessageContaining("chunk size");
+        }
+        content.release();
+
+        // Nothing after the failed chunk may be surfaced as a second, smuggled request.
+        assertFalse(channel.finish());
+    }
+
+    @ParameterizedTest(name = "[{index}] '{arguments}'")
+    @ValueSource(strings = {
+        "0\u0000X",
+        "0\u000bX",
+        "0\u0001X",
+        "0\u001fX",
+        "0\rX",
+        "0\fX",
+        "5\u0000",
+        "5\u000b",
+    })
+    public void mustRejectChunkSizeWithControlCharacters(String chunkSizeLine) {
+        String requestStr = "POST / HTTP/1.1\r\n" +
+            "Host: example\r\n" +
+            "Transfer-Encoding: chunked\r\n" +
+            "\r\n" +
+            chunkSizeLine + "\r\n" +
+            "\r\n" +
+            "GET /smuggled HTTP/1.1\r\n" +
+            "Host: example\r\n" +
+            "\r\n";
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+        channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.ISO_8859_1));
+        HttpRequest request = channel.readInbound();
+        assertTrue(request.decoderResult().isSuccess());
+        boolean rejected = false;
+        for (;;) {
+            Object msg = channel.readInbound();
+            if (msg == null) {
+                break;
+            }
+            assertFalse(msg instanceof HttpRequest, "Smuggled request decoded for " + chunkSizeLine);
+            if (msg instanceof HttpContent) {
+                HttpContent content = (HttpContent) msg;
+                if (content.decoderResult().isFailure()) {
+                    rejected = true;
+                    assertThat(content.decoderResult().cause()).hasMessageContaining("chunk size");
+                }
+                content.release();
+            }
+        }
+        assertTrue(rejected, "Chunk size line with control characters was not rejected");
+        assertFalse(channel.finishAndReleaseAll());
+    }
+
     @Test
     public void testOrderOfHeadersWithContentLength() {
         String requestStr = "GET /some/path HTTP/1.1\r\n" +
